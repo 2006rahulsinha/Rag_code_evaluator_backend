@@ -12,7 +12,10 @@ EMBED_MODEL = "nomic-embed-text"
 
 def get_collection():
     db = chromadb.PersistentClient(path=CHROMA_PATH)
-    return db.get_or_create_collection(name=COLLECTION_NAME)
+    return db.get_or_create_collection(
+        name=COLLECTION_NAME,
+        metadata={"hnsw:space" : "cosine"}
+        )
 
 
 def chunk_file(filepath: str, repo_root: str) -> list[dict]:

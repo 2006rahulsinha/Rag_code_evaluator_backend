@@ -1,6 +1,8 @@
 # backend/query.py
 import chromadb
 import requests
+import json
+from typing import Generator
 from config import CHAT_MODEL, CHROMA_PATH, COLLECTION_NAME
 
 OLLAMA_URL  = "http://localhost:11434"
@@ -9,16 +11,15 @@ EMBED_MODEL = "nomic-embed-text"
 
 def get_collection():
     db = chromadb.PersistentClient(path=CHROMA_PATH)
-    return db.get_or_create_collection(name=COLLECTION_NAME)
+    return db.get_or_create_collection(
+        name=COLLECTION_NAME,
+        metadata={"hnsw:space":"cosine"})
 
 
 def embed_query(question: str) -> list[float]:
     response = requests.post(
         f"{OLLAMA_URL}/api/embeddings",
-        json={
-            "model": EMBED_MODEL,
-            "prompt": question,
-        }
+        json={"model": EMBED_MODEL, "prompt": question}
     )
     response.raise_for_status()
     return response.json()["embedding"]
@@ -87,3 +88,38 @@ def query_codebase(question: str) -> dict:
         "answer":  response.json()["message"]["content"],
         "sources": chunks,
     }
+
+
+def query_codebase_stream(question: str) -> Generator:
+    chunks = retrieve(question, top_k=5)
+    prompt = build_prompt(question, chunks)
+
+    yield f"data: {json.dumps({'type': 'sources', 'sources': chunks})}\n\n"
+
+    with requests.post(
+        f"{OLLAMA_URL}/api/chat",
+        json={
+            "model": CHAT_MODEL,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": True,   
+        },
+        stream=True,          
+    ) as response:
+        response.raise_for_status()
+
+        for line in response.iter_lines():
+            if not line:
+                continue
+
+
+            data = json.loads(line)
+            token = data.get("message", {}).get("content", "")
+
+            if token:
+               
+                yield f"data: {json.dumps({'type': 'token', 'token': token})}\n\n"
+
+           
+            if data.get("done"):
+                yield f"data: {json.dumps({'type': 'done'})}\n\n"
+                break

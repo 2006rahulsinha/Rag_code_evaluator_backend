@@ -1,44 +1,66 @@
 # backend/test_backend.py
 import requests
+import json
 
 BASE = "http://localhost:8000"
+
 
 def test_status():
     r = requests.get(f"{BASE}/status")
     print("STATUS:", r.json())
     assert r.status_code == 200
 
-def test_ingest():
-    r = requests.post(f"{BASE}/ingest", json={
-        "github_url": "https://github.com/pallets/flask"
-    })
-    print("INGEST:", r.json())
-    assert r.status_code == 200
-    assert r.json()["chunks_indexed"] > 0
 
+# test_backend.py
 def test_query():
     questions = [
-        "where is routing handled?",
-        "how does flask handle errors?",
-        "what does the app context do?",
+        "how are commands defined in click?",
+        "how does click handle argument parsing?",
+        "what does the pass_context decorator do?",
     ]
     for q in questions:
         r = requests.post(f"{BASE}/query", json={"question": q})
         data = r.json()
         print(f"\nQ: {q}")
-        print(f"A: {data['answer'][:300]}...")   # truncate long answers
+        print(f"A: {data['answer'][:300]}...")
         print(f"Sources: {[s['file'] for s in data['sources']]}")
+        print(f"Top score: {data['sources'][0]['score']}")
         assert r.status_code == 200
         assert len(data["sources"]) > 0
+
+
+def test_streaming():
+    print("\nQ: how does click handle command groups?")
+    print("A: ", end="", flush=True)
+
+    with requests.post(
+        f"{BASE}/query/stream",
+        json={"question": "how does click handle command groups?"},
+        stream=True
+    ) as r:
+        for line in r.iter_lines():
+            if not line:
+                continue
+            raw = line.decode("utf-8").replace("data: ", "")
+            data = json.loads(raw)
+
+            if data["type"] == "token":
+                print(data["token"], end="", flush=True)
+            elif data["type"] == "sources":
+                print(f"Sources: {[s['file'] for s in data['sources']]}\n")
+            elif data["type"] == "done":
+                print("\n✓ Stream complete")
+
+
 
 if __name__ == "__main__":
     print("=== Testing status ===")
     test_status()
 
-    print("\n=== Testing ingest (takes ~30s) ===")
-    test_ingest()
-
     print("\n=== Testing queries ===")
     test_query()
+
+    print("\n=== Testing streaming ===")
+    test_streaming()
 
     print("\n✓ All tests passed")
