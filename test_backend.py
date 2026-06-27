@@ -50,7 +50,18 @@ def test_streaming():
                 print(f"Sources: {[s['file'] for s in data['sources']]}\n")
             elif data["type"] == "done":
                 print("\n✓ Stream complete")
+def test_hybrid_search():
+    print("\n=== Comparing retrieval methods ===")
+    question = "how does pass_context work?"
 
+    # test hybrid
+    r = requests.post(f"{BASE}/query", json={"question": question})
+    data = r.json()
+    print(f"\nQ: {question}")
+    print(f"Top sources:")
+    for s in data["sources"]:
+        print(f"  {s['file']}:{s['line_start']} — RRF score: {s['score']}")
+    print(f"A: {data['answer'][:400]}...")
 
 
 if __name__ == "__main__":
@@ -63,4 +74,7 @@ if __name__ == "__main__":
     print("\n=== Testing streaming ===")
     test_streaming()
 
+    print("\n=== Testing hybrid search ===")
+    test_hybrid_search()
+    
     print("\n✓ All tests passed")
