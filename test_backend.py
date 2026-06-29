@@ -62,8 +62,50 @@ def test_hybrid_search():
     for s in data["sources"]:
         print(f"  {s['file']}:{s['line_start']} — RRF score: {s['score']}")
     print(f"A: {data['answer'][:400]}...")
+def test_memory():
+    print("\n=== Testing conversation memory ===")
+    history = []
 
+    questions = [
+        "what does pass_context do?",
+        "show me an example of that",       # follow-up — uses "that"
+        "where exactly is it defined?",     # follow-up — uses "it"
+    ]
 
+    for question in questions:
+        print(f"\nQ: {question}")
+
+        r = requests.post(f"{BASE}/query/memory", json={
+            "question": question,
+            "history":  history,
+        })
+        data = r.json()
+
+        print(f"Contextualized: {data['contextualized_query']}")
+        print(f"A: {data['answer'][:300]}...")
+        print(f"Sources: {[s['file'] for s in data['sources']]}")
+
+        # update history for next turn
+        history.append({"role": "user",      "content": question})
+        history.append({"role": "assistant", "content": data["answer"]})
+
+def test_query_expansion():
+    print("\n=== Testing query expansion ===")
+
+    # these questions use vague phrasing — expansion should help
+    questions = [
+        "how do I make a CLI command?",         # vague user phrasing
+        "what handles errors in click?",         # ambiguous
+        "how do I get the current context?",     # natural language
+    ]
+
+    for q in questions:
+        print(f"\nQ: {q}")
+        r = requests.post(f"{BASE}/query", json={"question": q})
+        data = r.json()
+        print(f"Sources: {[s['file'] for s in data['sources']]}")
+        print(f"A: {data['answer'][:200]}...")
+        assert r.status_code == 200
 if __name__ == "__main__":
     print("=== Testing status ===")
     test_status()
@@ -77,4 +119,8 @@ if __name__ == "__main__":
     print("\n=== Testing hybrid search ===")
     test_hybrid_search()
     
+    print("\n=== Testing memory ===")
+    test_memory()
+    print("\n=== Testing query expansion ===")
+    test_query_expansion()
     print("\n✓ All tests passed")

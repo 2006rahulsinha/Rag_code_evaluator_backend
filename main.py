@@ -4,7 +4,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from ingest import ingest_repo
-from query import query_codebase, query_codebase_stream
+from query import query_codebase, query_codebase_stream,query_with_memory, query_with_memory_stream
 
 app = FastAPI()
 
@@ -21,6 +21,9 @@ class IngestRequest(BaseModel):
 class QueryRequest(BaseModel):
     question: str
 
+class MemoryQueryRequest(BaseModel):
+    question: str
+    history:  list[dict] = []   # defaults to empty — first message works fine
 
 @app.post("/ingest")
 def ingest(req: IngestRequest):
@@ -51,7 +54,27 @@ def query_stream(req: QueryRequest):
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+@app.post("/query/memory")
+def query_memory(req: MemoryQueryRequest):
+    try:
+        return query_with_memory(req.question, req.history)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
+
+@app.post("/query/memory/stream")
+def query_memory_stream(req: MemoryQueryRequest):
+    try:
+        return StreamingResponse(
+            query_with_memory_stream(req.question, req.history),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control":    "no-cache",
+                "X-Accel-Buffering": "no",
+            }
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/status")
 def status():
