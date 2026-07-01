@@ -1,37 +1,42 @@
 {
   "summary": {
-    "retrieval_accuracy": 0.84,
-    "context_precision": 0.40152,
-    "answer_faithfulness": 0.924,
-    "answer_relevance": 0.992,
-    "composite": 0.7995040000000001
+    "retrieval_accuracy": 0.8,
+    "context_precision": 0.46564,
+    "answer_faithfulness": 0.7440000000000001,
+    "answer_relevance": 0.924,
+    "composite": 0.7467280000000001
+  },
+  "judge_reliability": {
+    "calls": 102,
+    "fallback_0_5": 0,
+    "fallback_full_scan": 0
   },
   "per_question": [
     {
       "question": "how is pass_context implemented?",
       "retrieval_hit": false,
-      "precision": 0.25,
-      "faithfulness": 1.0,
-      "relevance": 1.0
+      "precision": 0.5,
+      "faithfulness": 0.0,
+      "relevance": 0.5
     },
     {
       "question": "how are commands defined and registered?",
       "retrieval_hit": true,
-      "precision": 0.85,
-      "faithfulness": 1.0,
+      "precision": 1.0,
+      "faithfulness": 0.0,
       "relevance": 1.0
     },
     {
       "question": "how does the make_context method work?",
       "retrieval_hit": true,
-      "precision": 0.3,
+      "precision": 0.463,
       "faithfulness": 1.0,
       "relevance": 1.0
     },
     {
       "question": "how does click invoke a command?",
       "retrieval_hit": true,
-      "precision": 0.675,
+      "precision": 1.0,
       "faithfulness": 1.0,
       "relevance": 1.0
     },
@@ -45,14 +50,14 @@
     {
       "question": "how does click handle argument parsing?",
       "retrieval_hit": true,
-      "precision": 0.45,
-      "faithfulness": 1.0,
+      "precision": 0.588,
+      "faithfulness": 0.5,
       "relevance": 1.0
     },
     {
       "question": "how are options defined in click?",
       "retrieval_hit": true,
-      "precision": 0.0,
+      "precision": 0.5,
       "faithfulness": 1.0,
       "relevance": 1.0
     },
@@ -66,7 +71,7 @@
     {
       "question": "how does click handle default values for options?",
       "retrieval_hit": true,
-      "precision": 0.325,
+      "precision": 0.3,
       "faithfulness": 1.0,
       "relevance": 1.0
     },
@@ -80,77 +85,77 @@
     {
       "question": "how does click handle type conversion?",
       "retrieval_hit": true,
-      "precision": 0.35,
+      "precision": 0.5,
       "faithfulness": 1.0,
       "relevance": 1.0
     },
     {
       "question": "how is the choice type implemented?",
       "retrieval_hit": true,
-      "precision": 0.25,
+      "precision": 0.35,
       "faithfulness": 1.0,
-      "relevance": 1.0
+      "relevance": 0.8
     },
     {
       "question": "how does click handle file path types?",
       "retrieval_hit": true,
-      "precision": 1.0,
+      "precision": 0.675,
       "faithfulness": 1.0,
       "relevance": 1.0
     },
     {
       "question": "how does click validate integer input?",
       "retrieval_hit": true,
-      "precision": 0.35,
-      "faithfulness": 0.5,
+      "precision": 0.25,
+      "faithfulness": 0.0,
       "relevance": 1.0
     },
     {
       "question": "how is the context object structured?",
       "retrieval_hit": true,
-      "precision": 0.425,
-      "faithfulness": 0.5,
+      "precision": 0.45,
+      "faithfulness": 1.0,
       "relevance": 1.0
     },
     {
       "question": "how does click manage context inheritance?",
       "retrieval_hit": true,
-      "precision": 0.25,
-      "faithfulness": 1.0,
+      "precision": 0.35,
+      "faithfulness": 0.85,
       "relevance": 1.0
     },
     {
       "question": "how does context cleanup work in click?",
       "retrieval_hit": true,
-      "precision": 0.33,
-      "faithfulness": 1.0,
-      "relevance": 0.8
+      "precision": 0.4,
+      "faithfulness": 0.5,
+      "relevance": 0.85
     },
     {
       "question": "how does click handle terminal output and echo?",
       "retrieval_hit": true,
-      "precision": 0.25,
+      "precision": 0.5,
       "faithfulness": 1.0,
       "relevance": 1.0
     },
     {
       "question": "how does click format help text?",
       "retrieval_hit": true,
-      "precision": 0.25,
-      "faithfulness": 0.65,
-      "relevance": 1.0
+      "precision": 0.375,
+      "faithfulness": 0.75,
+      "relevance": 0.95
     },
     {
       "question": "how does click handle colored output?",
       "retrieval_hit": false,
-      "precision": 0.35,
-      "faithfulness": 0.85,
+      "precision": 0.0,
+      "faithfulness": 0.0,
       "relevance": 1.0
     },
     {
       "question": "how does click handle progress bars?",
       "retrieval_hit": true,
-      "precision": 0.383,
+      "precision": 0.54,
       "faithfulness": 1.0,
       "relevance": 1.0
     },
@@ -158,13 +163,13 @@
       "question": "how does click handle exceptions?",
       "retrieval_hit": false,
       "precision": 0.25,
-      "faithfulness": 1.0,
-      "relevance": 1.0
+      "faithfulness": 0.0,
+      "relevance": 0.0
     },
     {
       "question": "how does click handle bad parameter errors?",
-      "retrieval_hit": true,
-      "precision": 0.5,
+      "retrieval_hit": false,
+      "precision": 0.25,
       "faithfulness": 1.0,
       "relevance": 1.0
     },
@@ -172,13 +177,13 @@
       "question": "how does click handle user abort?",
       "retrieval_hit": true,
       "precision": 0.75,
-      "faithfulness": 0.6,
+      "faithfulness": 1.0,
       "relevance": 1.0
     },
     {
       "question": "how does click support testing CLI applications?",
       "retrieval_hit": false,
-      "precision": 0.4,
+      "precision": 0.55,
       "faithfulness": 1.0,
       "relevance": 1.0
     }

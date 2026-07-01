@@ -1,8 +1,7 @@
-# backend/eval.py
 import requests
 import json
 import re
-
+from query import analyze_rerank_thresholds, multi_query_retrieve
 BASE      = "http://localhost:8000"
 OLLAMA    = "http://localhost:11434"
 JUDGE_MODEL = "mistral"   # same model you use for generation
@@ -136,6 +135,11 @@ def normalize(path: str) -> str:
     return path.replace("\\", "/").lower()
 
 
+# tracks how often the judge's output couldn't be parsed cleanly,
+# so a noisy/uncooperative judge model doesn't silently distort metrics
+JUDGE_STATS = {"calls": 0, "fallback_0_5": 0, "fallback_full_scan": 0}
+
+
 def llm_judge(prompt: str) -> str:
     """Ask Ollama to judge something — returns raw text response."""
     response = requests.post(
@@ -144,15 +148,34 @@ def llm_judge(prompt: str) -> str:
             "model":    JUDGE_MODEL,
             "messages": [{"role": "user", "content": prompt}],
             "stream":   False,
+            "options":  {"temperature": 0},   # deterministic judging
         }
     )
     response.raise_for_status()
     return response.json()["message"]["content"].strip()
 
+def build_threshold_eval_samples(eval_set: list[dict] = EVAL_SET) -> list[dict]:
+    samples = []
+    for case in eval_set:
+        question = case["question"]
+        chunks   = multi_query_retrieve(question, top_k=15)  # pre-filter candidate pool
+        samples.append({
+            "question":       question,
+            "chunks":         chunks,
+            "relevant_files": {normalize(f) for f in case["expected_files"]},
+        })
+    return samples
 
+
+def run_threshold_analysis():
+    print("Building candidate chunks for threshold analysis...")
+    samples = build_threshold_eval_samples()
+    analyze_rerank_thresholds(samples)
 def extract_score(text: str) -> float:
     # only look at the last 20 chars — judge was told to reply with ONLY a number
     # so the score should be at the very end, not buried in explanation text
+    JUDGE_STATS["calls"] += 1
+
     tail    = text.strip()[-20:]
     matches = re.findall(r"\b(0\.\d+|1\.0|0|1)\b", tail)
     if matches:
@@ -164,14 +187,29 @@ def extract_score(text: str) -> float:
             pass
     # fallback: scan full text
     matches = re.findall(r"\b(0\.\d+|1\.0)\b", text)
-    for m in matches:
-        try:
-            val = float(m)
-            if 0.0 <= val <= 1.0:
-                return val
-        except ValueError:
-            continue
+    if matches:
+        JUDGE_STATS["fallback_full_scan"] += 1
+        for m in matches:
+            try:
+                val = float(m)
+                if 0.0 <= val <= 1.0:
+                    return val
+            except ValueError:
+                continue
+
+    # total parse failure — log it loudly, this silently injects a
+    # "neutral" score into averages otherwise
+    JUDGE_STATS["fallback_0_5"] += 1
+    print(f"\n  [judge parse failure] raw output: {text[:120]!r}")
     return 0.5
+
+
+def judge_score_avg(prompt: str, n: int = 1) -> float:
+    """Run the judge n times and average, to smooth single-call noise.
+    n=1 by default (no extra latency); bump to 2-3 when you need a more
+    stable number, e.g. for threshold-tuning decisions."""
+    scores = [extract_score(llm_judge(prompt)) for _ in range(n)]
+    return round(sum(scores) / len(scores), 3)
 
 
 # ----------------------------------------------------------------
@@ -191,7 +229,18 @@ def measure_retrieval_accuracy(expected_files: list[str], sources: list[dict]) -
 # METRIC 2 — Context Precision (LLM judge)
 # Of the 5 retrieved chunks, how many actually contributed to
 # answering the question? High noise = low precision.
+#
+# NOTE: this judges child_content — the same tight chunk the reranker
+# already scored — NOT parent_content (which is what's actually sent
+# to the LLM in the final prompt). Keep this in mind when interpreting
+# the score: it measures retrieval/rerank quality, not final prompt
+# quality. If you want to measure what the LLM actually saw, judge
+# parent_content instead (see PRECISION_JUDGE_FIELD below).
 # ----------------------------------------------------------------
+PRECISION_JUDGE_FIELD = "child_content"  # switch to "parent_content" to judge what the LLM actually sees
+PRECISION_SNIPPET_CHARS = 1200  # was 500 — too short risks judging on a truncated, misleading slice
+PRECISION_JUDGE_REPEATS = 1     # bump to 2-3 for more stable scores when tuning thresholds
+
 def measure_context_precision(
     question: str,
     answer: str,
@@ -199,6 +248,7 @@ def measure_context_precision(
 ) -> float:
     useful = 0
     for source in sources:
+        snippet = source.get(PRECISION_JUDGE_FIELD, source.get("content", ""))[:PRECISION_SNIPPET_CHARS]
         prompt = f"""Did the following code snippet contribute useful information
 to answering the question? Answer with a score between 0 and 1.
 0 = completely irrelevant, 1 = directly relevant and useful.
@@ -207,12 +257,11 @@ Reply with ONLY a number between 0 and 1, nothing else.
 Question: {question}
 
 Code snippet from {source['file']}:
-{source.get('child_content', source.get('content', ''))[:500]}
+{snippet}
 
 Score:"""
-        score_text = llm_judge(prompt)
-        score      = extract_score(score_text)
-        useful    += score
+        score   = judge_score_avg(prompt, n=PRECISION_JUDGE_REPEATS)
+        useful += score
 
     # average usefulness across all retrieved chunks
     return round(useful / len(sources), 3) if sources else 0.0
@@ -245,8 +294,7 @@ Answer to evaluate:
 
 Faithfulness score:"""
 
-    score_text = llm_judge(prompt)
-    return extract_score(score_text)
+    return judge_score_avg(prompt)
 
 
 # ----------------------------------------------------------------
@@ -267,8 +315,7 @@ Answer: {answer[:600]}
 
 Relevance score:"""
 
-    score_text = llm_judge(prompt)
-    return extract_score(score_text)
+    return judge_score_avg(prompt)
 
 
 # ----------------------------------------------------------------
@@ -359,6 +406,20 @@ def run_eval(verbose: bool = True):
     if avg_relevance < 0.7:
         print("  ⚠ Relevance low — answers are vague, improve prompt or use bigger model")
 
+    # judge reliability report — if fallback rate is high, treat the
+    # scores above with caution; the judge itself may be the noise source
+    total_judge_calls = JUDGE_STATS["calls"]
+    if total_judge_calls:
+        fallback_rate = JUDGE_STATS["fallback_0_5"] / total_judge_calls
+        print(f"\nJudge reliability:")
+        print(f"  Total judge calls:        {total_judge_calls}")
+        print(f"  Full-text-scan fallbacks: {JUDGE_STATS['fallback_full_scan']}")
+        print(f"  Parse failures (→ 0.5):   {JUDGE_STATS['fallback_0_5']} ({fallback_rate:.1%})")
+        if fallback_rate > 0.05:
+            print(f"  ⚠ >5% of judge calls failed to parse — precision/faithfulness/")
+            print(f"    relevance scores above may be distorted by injected 0.5 defaults.")
+            print(f"    Consider a stricter judge prompt or a different judge model.")
+
     # save results to JSON so you can track improvement over time
     with open("eval_results.json", "w") as f:
         json.dump({
@@ -369,6 +430,7 @@ def run_eval(verbose: bool = True):
                 "answer_relevance":   avg_relevance,
                 "composite":          composite,
             },
+            "judge_reliability": JUDGE_STATS,
             "per_question": results,
         }, f, indent=2)
     print("\nFull results saved to eval_results.json")
@@ -377,4 +439,5 @@ def run_eval(verbose: bool = True):
 
 
 if __name__ == "__main__":
+    # run_threshold_analysis()
     run_eval()

@@ -5,12 +5,12 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from ingest import ingest_repo
 from query import query_codebase, query_codebase_stream,query_with_memory, query_with_memory_stream
-
+from visualize import get_embedding_space
 app = FastAPI()
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5000"],
+    allow_origins=["http://localhost:5000","http://localhost:5173"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -75,7 +75,13 @@ def query_memory_stream(req: MemoryQueryRequest):
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
-
+@app.get("/embedding-space")
+def embedding_space(method: str = "umap"):
+    try:
+        return get_embedding_space(method=method)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    
 @app.get("/status")
 def status():
     return {"status": "ok"}

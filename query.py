@@ -8,11 +8,11 @@ from rank_bm25 import BM25Okapi
 from config import CHAT_MODEL, CHROMA_PATH, COLLECTION_NAME
 from sentence_transformers import CrossEncoder
 import re
-
+from scipy.special import expit
 OLLAMA_URL  = "http://localhost:11434"
 EMBED_MODEL = "nomic-embed-text"
 reranker    = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
-
+_bm25_cache = None
 TEST_FILE_PATTERNS = ("test_", "tests\\", "tests/", "/test/", "\\test\\", "_test.py")
 
 def _is_test_file(filepath: str) -> bool:
@@ -27,7 +27,7 @@ def get_collection():
     )
 
 
-def rerank(question: str, chunks: list[dict], top_k: int = 5) -> list[dict]:
+def rerank(question: str, chunks: list[dict], top_k: int = 5, threshold: float = 0.3) -> list[dict]:
     if not chunks:
         return chunks
 
@@ -42,17 +42,61 @@ def rerank(question: str, chunks: list[dict], top_k: int = 5) -> list[dict]:
             chunks = non_test
 
     # reranker scores on child_content — tight, focused, high signal
-    # parent_content is kept in the chunk dict for the LLM step
-    pairs  = [(question, chunk["child_content"]) for chunk in chunks]
-    scores = reranker.predict(pairs)
+    pairs      = [(question, chunk["child_content"]) for chunk in chunks]
+    raw_scores = reranker.predict(pairs)          # raw logits, NOT 0-1
+    scores     = expit(raw_scores)                 # calibrate to 0-1 probability
 
-    for chunk, score in zip(chunks, scores):
-        chunk["rerank_score"] = round(float(score), 4)
+    for chunk, raw, score in zip(chunks, raw_scores, scores):
+        chunk["rerank_score_raw"] = round(float(raw), 4)   # keep for debugging
+        chunk["rerank_score"]     = round(float(score), 4) # calibrated, use this
 
     reranked = sorted(chunks, key=lambda x: x["rerank_score"], reverse=True)
-    filtered = [c for c in reranked if c["rerank_score"] > 0.0]
+    filtered = [c for c in reranked if c["rerank_score"] > threshold]
     return filtered[:top_k] if filtered else reranked[:1]
+def analyze_rerank_thresholds(eval_samples: list[dict]):
+    """
+    eval_samples: [{"question": str, "chunks": list[dict], "relevant_files": set[str]}]
+    Prints score distribution for relevant vs irrelevant chunks so you can pick
+    a real threshold instead of assuming 0.5.
+    """
+    relevant_scores = []
+    irrelevant_scores = []
 
+    for sample in eval_samples:
+        question = sample["question"]
+        chunks = sample["chunks"]
+        relevant_files = sample["relevant_files"]
+
+        pairs = [(question, c["child_content"]) for c in chunks]
+        raw_scores = reranker.predict(pairs)
+        scores = expit(raw_scores)
+
+        for c, score in zip(chunks, scores):
+            normalized_file = c["file"].replace("\\", "/").lower()
+            is_relevant = any(exp in normalized_file for exp in relevant_files)
+            if is_relevant:
+                relevant_scores.append(score)
+            else:
+                irrelevant_scores.append(score)
+
+    import numpy as np
+    print(f"Relevant chunks   (n={len(relevant_scores)}): "
+          f"mean={np.mean(relevant_scores):.3f}, "
+          f"p10={np.percentile(relevant_scores, 10):.3f}, "
+          f"p50={np.percentile(relevant_scores, 50):.3f}")
+    print(f"Irrelevant chunks (n={len(irrelevant_scores)}): "
+          f"mean={np.mean(irrelevant_scores):.3f}, "
+          f"p90={np.percentile(irrelevant_scores, 90):.3f}, "
+          f"p50={np.percentile(irrelevant_scores, 50):.3f}")
+
+    # sweep thresholds, report precision/recall at each
+    for t in [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7]:
+        tp = sum(1 for s in relevant_scores if s > t)
+        fp = sum(1 for s in irrelevant_scores if s > t)
+        fn = sum(1 for s in relevant_scores if s <= t)
+        precision = tp / (tp + fp) if (tp + fp) else 0
+        recall    = tp / (tp + fn) if (tp + fn) else 0
+        print(f"threshold={t:.1f}  precision={precision:.3f}  recall={recall:.3f}")
 
 def embed_query(question: str) -> list[float]:
     # asymmetric counterpart to "search_document:" used at ingest time
@@ -65,7 +109,7 @@ def embed_query(question: str) -> list[float]:
     return response.json()["embedding"]
 
 
-def vector_retrieve(question: str, top_k: int = 20) -> list[dict]:
+def vector_retrieve(question: str, top_k: int = 12) -> list[dict]:
     collection   = get_collection()
     query_vector = embed_query(question)
 
@@ -114,15 +158,26 @@ def tokenize(text: str) -> list[str]:
 
     return tokens
 
-
-def bm25_retrieve(question: str, top_k: int = 20) -> list[dict]:
+def _get_bm25_index():
+    global _bm25_cache
     collection = get_collection()
-    all_data   = collection.get(include=["documents", "metadatas"])
-    documents  = all_data["documents"]
-    metadatas  = all_data["metadatas"]
+    current_count = collection.count()
 
-    tokenized    = [tokenize(doc) for doc in documents]
-    bm25         = BM25Okapi(tokenized)
+    if _bm25_cache is not None and _bm25_cache[3] == current_count:
+        return _bm25_cache[0], _bm25_cache[1], _bm25_cache[2]
+
+    all_data  = collection.get(include=["documents", "metadatas"])
+    documents = all_data["documents"]
+    metadatas = all_data["metadatas"]
+    tokenized = [tokenize(doc) for doc in documents]
+    bm25      = BM25Okapi(tokenized)
+
+    _bm25_cache = (bm25, documents, metadatas, current_count)
+    print(f"  [bm25] rebuilt index ({current_count} docs)")
+    return bm25, documents, metadatas
+
+def bm25_retrieve(question: str, top_k: int = 12) -> list[dict]:
+    bm25, documents, metadatas = _get_bm25_index()
     query_tokens = tokenize(question)
     scores       = bm25.get_scores(query_tokens)
 
@@ -151,7 +206,7 @@ def reciprocal_rank_fusion(
     vector_results: list[dict],
     bm25_results:   list[dict],
     k:              int   = 60,
-    top_k:          int   = 15,
+    top_k:          int   = 10,
     vector_weight:  float = 0.4,
     bm25_weight:    float = 0.6,
 ) -> list[dict]:
@@ -243,9 +298,9 @@ Do not guess or fill in gaps."""
     # Reranker already ran on the tight child_content, so parent swap is safe here.
     context_blocks = []
     for c in chunks:
-        llm_content = c.get("parent_content", c["child_content"])
-        line_start  = c.get("parent_start", c["line_start"])
-        line_end    = c.get("parent_end",   c["line_end"])
+        llm_content = c.get("child_content")
+        line_start  = c["line_start"]
+        line_end    = c["line_end"]
         context_blocks.append(
             f"### {c['file']} (lines {line_start}–{line_end})\n"
             f"```\n{llm_content}\n```"
@@ -452,7 +507,6 @@ Alternative queries:"""
 
 def multi_query_retrieve(question: str, top_k: int = 5) -> list[dict]:
     queries = expand_query(question)
-
     all_vector_results = []
     all_bm25_results   = []
 
