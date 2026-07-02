@@ -5,7 +5,6 @@ import os
 from typing import Generator
 from rank_bm25 import BM25Okapi
 from config import CHAT_MODEL
-from sentence_transformers import CrossEncoder
 import re
 from scipy.special import expit
 from ingest import _ensure_nomic_login
@@ -13,8 +12,8 @@ from nomic import embed
 
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_API_KEY = os.environ["GROQ_API_KEY"]
-
-reranker    = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
+COHERE_API_KEY = os.environ["COHERE_API_KEY"]
+COHERE_RERANK_URL = "https://api.cohere.com/v2/rerank"
 _bm25_cache = {}
 TEST_FILE_PATTERNS = ("test_", "tests\\", "tests/", "/test/", "\\test\\", "_test.py")
 
@@ -34,7 +33,7 @@ def rerank(question: str, chunks: list[dict], top_k: int = 5, threshold: float =
     if not chunks:
         return chunks
 
-    question_lower     = question.lower()
+    question_lower = question.lower()
     asking_about_tests = any(
         w in question_lower for w in ("test", "pytest", "unittest", "fixture", "mock")
     )
@@ -43,16 +42,30 @@ def rerank(question: str, chunks: list[dict], top_k: int = 5, threshold: float =
         if non_test:
             chunks = non_test
 
-    pairs      = [(question, chunk["child_content"]) for chunk in chunks]
-    raw_scores = reranker.predict(pairs)
-    scores     = expit(raw_scores)
+    documents = [c["child_content"] for c in chunks]
 
-    for chunk, raw, score in zip(chunks, raw_scores, scores):
-        chunk["rerank_score_raw"] = round(float(raw), 4)
-        chunk["rerank_score"]     = round(float(score), 4)
+    response = requests.post(
+        COHERE_RERANK_URL,
+        headers={
+            "Authorization": f"Bearer {COHERE_API_KEY}",
+            "Content-Type": "application/json",
+        },
+        json={
+            "model": "rerank-v3.5",
+            "query": question,
+            "documents": documents,
+            "top_n": len(documents),
+        },
+    )
+    response.raise_for_status()
+    results = response.json()["results"]  # each: {"index": int, "relevance_score": float}
 
-    reranked = sorted(chunks, key=lambda x: x["rerank_score"], reverse=True)
-    filtered = [c for c in reranked if c["rerank_score"] > threshold]
+    for r in results:
+        chunk = chunks[r["index"]]
+        chunk["rerank_score"] = round(r["relevance_score"], 4)
+
+    reranked = sorted(chunks, key=lambda x: x.get("rerank_score", 0), reverse=True)
+    filtered = [c for c in reranked if c.get("rerank_score", 0) > threshold]
     return filtered[:top_k] if filtered else reranked[:1]
 
 

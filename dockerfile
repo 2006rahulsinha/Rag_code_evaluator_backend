@@ -2,11 +2,9 @@ FROM python:3.13-slim
 
 # System dependencies:
 # - git: required at runtime by GitPython/ingest.py (clones repos)
-# - build-essential + gcc: some packages (e.g. onnxruntime deps, tokenizers) need to compile
 # - curl: handy for healthchecks / debugging
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
-    build-essential \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
