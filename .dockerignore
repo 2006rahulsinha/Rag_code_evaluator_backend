@@ -1,0 +1,13 @@
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.git
+.gitignore
+.env
+.env.*
+README.md
+eval_results.json
+test_backend.py
+eval.py
+chroma_db/
