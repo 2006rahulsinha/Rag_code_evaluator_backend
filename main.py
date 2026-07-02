@@ -12,7 +12,7 @@ app = FastAPI()
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5000","http://localhost:5173","https://rag-code-evaluator-frontend.vercel.app/"],
+    allow_origins=["http://localhost:5000","http://localhost:5173","https://rag-code-evaluator-frontend.vercel.app"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
