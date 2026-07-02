@@ -1,23 +1,31 @@
 # backend/ingest.py
+import socket
+_orig_getaddrinfo = socket.getaddrinfo
+def _getaddrinfo_ipv4(*args, **kwargs):
+    return [r for r in _orig_getaddrinfo(*args, **kwargs) if r[0] == socket.AF_INET]
+socket.getaddrinfo = _getaddrinfo_ipv4
+
+from fastapi import FastAPI, HTTPException, Depends
 import os
 import tempfile
 import git
-import chromadb
-import requests
 import time
-from config import CHROMA_PATH, COLLECTION_NAME, CODE_EXTENSIONS
+import nomic
+from nomic import embed
+from config import CODE_EXTENSIONS
+
+NOMIC_MODEL = "nomic-embed-text-v1.5"
+NOMIC_DIMENSIONALITY = 768  # matches Supabase column: vector(768)
+BATCH_SIZE = 50  # chunks per API call — balances speed vs payload size
+
+_nomic_login_done = False
 
 
-OLLAMA_URL = "http://localhost:11434"
-EMBED_MODEL = "nomic-embed-text"   # 8192-token context, asymmetric prefix support
-
-
-def get_collection():
-    db = chromadb.PersistentClient(path=CHROMA_PATH)
-    return db.get_or_create_collection(
-        name=COLLECTION_NAME,
-        metadata={"hnsw:space": "cosine"}
-    )
+def _ensure_nomic_login():
+    global _nomic_login_done
+    if not _nomic_login_done:
+        nomic.login(os.environ["NOMIC_API_KEY"])
+        _nomic_login_done = True
 
 
 def chunk_file(filepath: str, repo_root: str) -> list[dict]:
@@ -131,39 +139,44 @@ def merge_small_chunks(chunks: list[dict], min_chars: int = 300) -> list[dict]:
     return merged
 
 
-def embed_single(text: str) -> list[float]:
-    # nomic-embed-text asymmetric prefix for document passages.
-    # Truncate to 3500 chars as a safety net against Ollama context limits.
-    prompt = f"search_document: {text[:3500]}"
-    response = requests.post(
-        f"{OLLAMA_URL}/api/embeddings",
-        json={"model": EMBED_MODEL, "prompt": prompt}
-    )
-    response.raise_for_status()
-    return response.json()["embedding"]
+def embed_chunks(chunks: list[dict]) -> list[list[float] | None]:
+    _ensure_nomic_login()
 
-
-def embed_chunks(chunks: list[dict]) -> list[list[float]]:
-    embeddings = []
     total = len(chunks)
+    embeddings: list[list[float] | None] = [None] * total
 
-    for i, chunk in enumerate(chunks):
-        try:
-            embedding = embed_single(chunk["embed_content"])
-            embeddings.append(embedding)
-        except Exception as e:
-            print(f"  Error at chunk {i} (size={len(chunk['embed_content'])} chars): {e}")
-            time.sleep(2)
-            embeddings.append(None)
+    for batch_start in range(0, total, BATCH_SIZE):
+        batch_end = min(batch_start + BATCH_SIZE, total)
+        batch     = chunks[batch_start:batch_end]
+        texts     = [c["embed_content"][:3500] for c in batch]
 
-        if (i + 1) % 50 == 0:
-            print(f"  Embedded {i+1}/{total} chunks...")
+        max_attempts = 3
+        for attempt in range(1, max_attempts + 1):
+            try:
+                output = embed.text(
+                    texts=texts,
+                    model=NOMIC_MODEL,
+                    task_type="search_document",
+                    dimensionality=NOMIC_DIMENSIONALITY,
+                )
+                batch_embeddings = output["embeddings"]
+                for offset, emb in enumerate(batch_embeddings):
+                    embeddings[batch_start + offset] = emb
+                break  # success, stop retrying this batch
+            except Exception as e:
+                print(f"  Error embedding batch {batch_start}-{batch_end} (attempt {attempt}/{max_attempts}): {e}")
+                if attempt < max_attempts:
+                    time.sleep(2 * attempt)  # exponential-ish backoff: 2s, 4s
+                else:
+                    print(f"  Giving up on batch {batch_start}-{batch_end} after {max_attempts} attempts")
+
+        print(f"  Embedded {batch_end}/{total} chunks...")
 
     return embeddings
 
 
-def ingest_repo(github_url: str) -> dict:
-    collection = get_collection()
+def ingest_repo(github_url: str, user_id: str) -> dict:
+    from db import supabase
 
     with tempfile.TemporaryDirectory() as tmpdir:
         print(f"Cloning {github_url}...")
@@ -195,30 +208,28 @@ def ingest_repo(github_url: str) -> dict:
 
         print(f"Successfully embedded {len(all_chunks)} chunks")
 
-        try:
-            collection.delete(where={"file": {"$ne": ""}})
-            print("Cleared old chunks from DB")
-        except Exception:
-            pass
+        # single-active-repo-per-user: wipe ALL this user's old chunks first
+        supabase.table("code_chunks").delete().eq("user_id", user_id).execute()
+        print("Cleared old chunks for this user")
 
-        # Store child_content as the searchable document (tight, focused).
-        # Store parent_content in metadata so query.py can retrieve it for the LLM.
-        # The embed vector was computed from embed_content (child + filename header).
-        collection.add(
-            ids        = [f"chunk_{i}" for i in range(len(all_chunks))],
-            embeddings = all_embeddings,
-            documents  = [c["child_content"] for c in all_chunks],
-            metadatas  = [
-                {
-                    "file":           c["file"],
-                    "line_start":     c["line_start"],
-                    "line_end":       c["line_end"],
-                    "parent_content": c["parent_content"],
-                    "parent_start":   c.get("parent_start", c["line_start"]),
-                    "parent_end":     c.get("parent_end",   c["line_end"]),
-                }
-                for c in all_chunks
-            ],
-        )
+        rows = [
+            {
+                "user_id":        user_id,
+                "repo":           github_url,
+                "file":           c["file"],
+                "line_start":     c["line_start"],
+                "line_end":       c["line_end"],
+                "parent_start":   c.get("parent_start", c["line_start"]),
+                "parent_end":     c.get("parent_end",   c["line_end"]),
+                "child_content":  c["child_content"],
+                "parent_content": c["parent_content"],
+                "embedding":      embedding,
+            }
+            for c, embedding in zip(all_chunks, all_embeddings)
+        ]
+
+        # batch insert — Supabase recommends chunks of ~500 rows per call
+        for i in range(0, len(rows), 500):
+            supabase.table("code_chunks").insert(rows[i:i + 500]).execute()
 
         return {"chunks_indexed": len(all_chunks), "repo": github_url}

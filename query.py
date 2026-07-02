@@ -1,37 +1,39 @@
 # backend/query.py
-import chromadb
 import requests
 import json
 import os
 from typing import Generator
 from rank_bm25 import BM25Okapi
-from config import CHAT_MODEL, CHROMA_PATH, COLLECTION_NAME
+from config import CHAT_MODEL
 from sentence_transformers import CrossEncoder
 import re
 from scipy.special import expit
-OLLAMA_URL  = "http://localhost:11434"
-EMBED_MODEL = "nomic-embed-text"
+from ingest import _ensure_nomic_login
+from nomic import embed
+
+GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
+GROQ_API_KEY = os.environ["GROQ_API_KEY"]
+
 reranker    = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
-_bm25_cache = None
+_bm25_cache = {}
 TEST_FILE_PATTERNS = ("test_", "tests\\", "tests/", "/test/", "\\test\\", "_test.py")
+
 
 def _is_test_file(filepath: str) -> bool:
     return any(p in filepath for p in TEST_FILE_PATTERNS)
 
 
-def get_collection():
-    db = chromadb.PersistentClient(path=CHROMA_PATH)
-    return db.get_or_create_collection(
-        name=COLLECTION_NAME,
-        metadata={"hnsw:space": "cosine"}
-    )
+def _groq_headers() -> dict:
+    return {
+        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Content-Type": "application/json",
+    }
 
 
 def rerank(question: str, chunks: list[dict], top_k: int = 5, threshold: float = 0.3) -> list[dict]:
     if not chunks:
         return chunks
 
-    # hard-filter test files unless the question is explicitly about tests
     question_lower     = question.lower()
     asking_about_tests = any(
         w in question_lower for w in ("test", "pytest", "unittest", "fixture", "mock")
@@ -41,24 +43,20 @@ def rerank(question: str, chunks: list[dict], top_k: int = 5, threshold: float =
         if non_test:
             chunks = non_test
 
-    # reranker scores on child_content — tight, focused, high signal
     pairs      = [(question, chunk["child_content"]) for chunk in chunks]
-    raw_scores = reranker.predict(pairs)          # raw logits, NOT 0-1
-    scores     = expit(raw_scores)                 # calibrate to 0-1 probability
+    raw_scores = reranker.predict(pairs)
+    scores     = expit(raw_scores)
 
     for chunk, raw, score in zip(chunks, raw_scores, scores):
-        chunk["rerank_score_raw"] = round(float(raw), 4)   # keep for debugging
-        chunk["rerank_score"]     = round(float(score), 4) # calibrated, use this
+        chunk["rerank_score_raw"] = round(float(raw), 4)
+        chunk["rerank_score"]     = round(float(score), 4)
 
     reranked = sorted(chunks, key=lambda x: x["rerank_score"], reverse=True)
     filtered = [c for c in reranked if c["rerank_score"] > threshold]
     return filtered[:top_k] if filtered else reranked[:1]
+
+
 def analyze_rerank_thresholds(eval_samples: list[dict]):
-    """
-    eval_samples: [{"question": str, "chunks": list[dict], "relevant_files": set[str]}]
-    Prints score distribution for relevant vs irrelevant chunks so you can pick
-    a real threshold instead of assuming 0.5.
-    """
     relevant_scores = []
     irrelevant_scores = []
 
@@ -89,7 +87,6 @@ def analyze_rerank_thresholds(eval_samples: list[dict]):
           f"p90={np.percentile(irrelevant_scores, 90):.3f}, "
           f"p50={np.percentile(irrelevant_scores, 50):.3f}")
 
-    # sweep thresholds, report precision/recall at each
     for t in [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7]:
         tp = sum(1 for s in relevant_scores if s > t)
         fp = sum(1 for s in irrelevant_scores if s > t)
@@ -98,86 +95,85 @@ def analyze_rerank_thresholds(eval_samples: list[dict]):
         recall    = tp / (tp + fn) if (tp + fn) else 0
         print(f"threshold={t:.1f}  precision={precision:.3f}  recall={recall:.3f}")
 
+
 def embed_query(question: str) -> list[float]:
-    # asymmetric counterpart to "search_document:" used at ingest time
-    prefixed = f"search_query: {question}"
-    response = requests.post(
-        f"{OLLAMA_URL}/api/embeddings",
-        json={"model": EMBED_MODEL, "prompt": prefixed}
+    _ensure_nomic_login()
+    output = embed.text(
+        texts=[question],
+        model="nomic-embed-text-v1.5",
+        task_type="search_query",
+        dimensionality=768,
     )
-    response.raise_for_status()
-    return response.json()["embedding"]
+    return output["embeddings"][0]
 
 
-def vector_retrieve(question: str, top_k: int = 12) -> list[dict]:
-    collection   = get_collection()
+def vector_retrieve(question: str, user_id: str, top_k: int = 12) -> list[dict]:
+    from db import supabase
     query_vector = embed_query(question)
+    result = supabase.rpc("match_chunks", {
+        "query_embedding": query_vector,
+        "match_user_id": user_id,
+        "match_count": top_k,
+    }).execute()
 
-    results = collection.query(
-        query_embeddings=[query_vector],
-        n_results=top_k,
-        include=["documents", "metadatas", "distances"],
-    )
-
-    chunks = []
-    for doc, meta, dist in zip(
-        results["documents"][0],
-        results["metadatas"][0],
-        results["distances"][0],
-    ):
-        chunks.append({
-            "child_content":  doc,                        # tight chunk — for reranker
-            "parent_content": meta.get("parent_content", doc),  # wide chunk — for LLM
-            "file":           meta["file"],
-            "line_start":     meta["line_start"],
-            "line_end":       meta["line_end"],
-            "parent_start":   meta.get("parent_start", meta["line_start"]),
-            "parent_end":     meta.get("parent_end",   meta["line_end"]),
-            "score":          round(1 - dist, 3),
-        })
-
-    return chunks
+    return [
+        {
+            "child_content": row["child_content"],
+            "parent_content": row["parent_content"],
+            "file": row["file"],
+            "line_start": row["line_start"],
+            "line_end": row["line_end"],
+            "parent_start": row["parent_start"],
+            "parent_end": row["parent_end"],
+            "score": round(row["similarity"], 3),
+        }
+        for row in result.data
+    ]
 
 
 def tokenize(text: str) -> list[str]:
-    # Preserves compound terms AND splits them so BM25 matches both
-    # "embed_query" as a unit and "embed"/"query" individually.
     tokens = []
     for word in re.findall(r"[a-zA-Z_][a-zA-Z0-9_]*", text):
         tokens.append(word.lower())
 
-        # snake_case split: embed_query → [embed, query]
         parts = [p for p in word.split("_") if p]
         if len(parts) > 1:
             tokens.extend(p.lower() for p in parts)
 
-        # camelCase split: embedQuery → [embed, query]
         camel_parts = re.findall(r'[A-Z]?[a-z]+|[A-Z]+(?=[A-Z]|$)', word)
         if len(camel_parts) > 1:
             tokens.extend(p.lower() for p in camel_parts)
 
     return tokens
 
-def _get_bm25_index():
+
+def _get_bm25_index(user_id: str):
+    from db import supabase
     global _bm25_cache
-    collection = get_collection()
-    current_count = collection.count()
 
-    if _bm25_cache is not None and _bm25_cache[3] == current_count:
-        return _bm25_cache[0], _bm25_cache[1], _bm25_cache[2]
+    count_result = supabase.table("code_chunks").select("id", count="exact").eq("user_id", user_id).execute()
+    current_count = count_result.count
 
-    all_data  = collection.get(include=["documents", "metadatas"])
-    documents = all_data["documents"]
-    metadatas = all_data["metadatas"]
+    cached = _bm25_cache.get(user_id)
+    if cached is not None and cached[3] == current_count:
+        return cached[0], cached[1], cached[2]
+
+    all_data = supabase.table("code_chunks").select(
+        "child_content, parent_content, file, line_start, line_end, parent_start, parent_end"
+    ).eq("user_id", user_id).execute()
+
+    documents = [row["child_content"] for row in all_data.data]
+    metadatas = all_data.data
     tokenized = [tokenize(doc) for doc in documents]
     bm25      = BM25Okapi(tokenized)
 
-    _bm25_cache = (bm25, documents, metadatas, current_count)
-    print(f"  [bm25] rebuilt index ({current_count} docs)")
+    _bm25_cache[user_id] = (bm25, documents, metadatas, current_count)
+    print(f"  [bm25] rebuilt index for user {user_id} ({current_count} docs)")
     return bm25, documents, metadatas
 
-def bm25_retrieve(question: str, top_k: int = 12) -> list[dict]:
-    bm25, documents, metadatas = _get_bm25_index()
+
+def bm25_retrieve(question: str, user_id: str, top_k: int = 12) -> list[dict]:
+    bm25, documents, metadatas = _get_bm25_index(user_id)
     query_tokens = tokenize(question)
     scores       = bm25.get_scores(query_tokens)
 
@@ -258,15 +254,17 @@ Follow-up question: {question}
 Standalone question:"""
 
     response = requests.post(
-        f"{OLLAMA_URL}/api/chat",
+        GROQ_API_URL,
+        headers=_groq_headers(),
         json={
-            "model":    CHAT_MODEL,
+            "model": CHAT_MODEL,
             "messages": [{"role": "user", "content": contextualize_prompt}],
-            "stream":   False,
-        }
+            "stream": False,
+            "reasoning_effort": "low",
+        },
     )
     response.raise_for_status()
-    rewritten = response.json()["message"]["content"].strip()
+    rewritten = response.json()["choices"][0]["message"]["content"].strip()
 
     if (
         not rewritten
@@ -294,8 +292,6 @@ If the answer is NOT clearly present in the provided snippets, say exactly:
 "The relevant code was not retrieved — try rephrasing your question."
 Do not guess or fill in gaps."""
 
-    # LLM gets parent_content — the wider 120-line window for full context.
-    # Reranker already ran on the tight child_content, so parent swap is safe here.
     context_blocks = []
     for c in chunks:
         llm_content = c.get("child_content")
@@ -309,7 +305,6 @@ Do not guess or fill in gaps."""
 
     messages = [{"role": "system", "content": system_prompt}]
 
-    # only user turns from history — prior assistant answers compound hallucinations
     history_user_only = [m for m in history[-6:] if m["role"] == "user"]
     messages.extend(history_user_only)
 
@@ -321,12 +316,11 @@ Do not guess or fill in gaps."""
     return messages
 
 
-def retrieve(question: str, top_k: int = 3) -> list[dict]:
-    return multi_query_retrieve(question, top_k=top_k)
+def retrieve(question: str, user_id: str, top_k: int = 3) -> list[dict]:
+    return multi_query_retrieve(question, user_id, top_k=top_k)
 
 
 def build_prompt(question: str, chunks: list[dict]) -> str:
-    # LLM gets parent_content for full context
     context_blocks = []
     for c in chunks:
         llm_content = c.get("parent_content", c["child_content"])
@@ -351,38 +345,42 @@ Question: {question}
 Answer:"""
 
 
-def query_codebase(question: str) -> dict:
-    chunks = retrieve(question, top_k=5)
+def query_codebase(question: str, user_id: str) -> dict:
+    chunks = retrieve(question, user_id, top_k=5)
     prompt = build_prompt(question, chunks)
 
     response = requests.post(
-        f"{OLLAMA_URL}/api/chat",
+        GROQ_API_URL,
+        headers=_groq_headers(),
         json={
-            "model":    CHAT_MODEL,
+            "model": CHAT_MODEL,
             "messages": [{"role": "user", "content": prompt}],
-            "stream":   False,
-        }
+            "stream": False,
+            "reasoning_effort": "low",
+        },
     )
     response.raise_for_status()
 
     return {
-        "answer":  response.json()["message"]["content"],
+        "answer": response.json()["choices"][0]["message"]["content"],
         "sources": chunks,
     }
 
 
-def query_codebase_stream(question: str) -> Generator:
-    chunks = retrieve(question, top_k=5)
+def query_codebase_stream(question: str, user_id: str) -> Generator:
+    chunks = retrieve(question, user_id, top_k=5)
     prompt = build_prompt(question, chunks)
 
     yield f"data: {json.dumps({'type': 'sources', 'sources': chunks})}\n\n"
 
     with requests.post(
-        f"{OLLAMA_URL}/api/chat",
+        GROQ_API_URL,
+        headers=_groq_headers(),
         json={
-            "model":    CHAT_MODEL,
+            "model": CHAT_MODEL,
             "messages": [{"role": "user", "content": prompt}],
-            "stream":   True,
+            "stream": True,
+            "reasoning_effort": "low",
         },
         stream=True,
     ) as response:
@@ -391,53 +389,67 @@ def query_codebase_stream(question: str) -> Generator:
         for line in response.iter_lines():
             if not line:
                 continue
-            data  = json.loads(line)
-            token = data.get("message", {}).get("content", "")
+            decoded = line.decode("utf-8")
+            if not decoded.startswith("data: "):
+                continue
+
+            payload = decoded[len("data: "):]
+            if payload.strip() == "[DONE]":
+                yield f"data: {json.dumps({'type': 'done'})}\n\n"
+                break
+
+            try:
+                data = json.loads(payload)
+            except json.JSONDecodeError:
+                continue
+
+            delta = data.get("choices", [{}])[0].get("delta", {})
+            token = delta.get("content", "")
 
             if token:
                 yield f"data: {json.dumps({'type': 'token', 'token': token})}\n\n"
 
-            if data.get("done"):
-                yield f"data: {json.dumps({'type': 'done'})}\n\n"
-                break
 
-
-def query_with_memory(question: str, history: list[dict]) -> dict:
+def query_with_memory(question: str, history: list[dict], user_id: str) -> dict:
     standalone_question = contextualize_query(question, history)
-    chunks              = retrieve(standalone_question, top_k=5)
-    messages            = build_prompt_with_history(question, chunks, history)
+    chunks   = retrieve(standalone_question, user_id, top_k=5)
+    messages = build_prompt_with_history(question, chunks, history)
 
     response = requests.post(
-        f"{OLLAMA_URL}/api/chat",
+        GROQ_API_URL,
+        headers=_groq_headers(),
         json={
-            "model":    CHAT_MODEL,
+            "model": CHAT_MODEL,
             "messages": messages,
-            "stream":   False,
-        }
+            "stream": False,
+            "reasoning_effort": "low",
+        },
     )
     response.raise_for_status()
 
     return {
-        "answer":               response.json()["message"]["content"],
-        "sources":              chunks,
+        "answer": response.json()["choices"][0]["message"]["content"],
+        "sources": chunks,
         "contextualized_query": standalone_question,
     }
 
 
-def query_with_memory_stream(question: str, history: list[dict]) -> Generator:
+def query_with_memory_stream(question: str, history: list[dict], user_id: str) -> Generator:
     standalone_question = contextualize_query(question, history)
-    chunks              = retrieve(standalone_question, top_k=5)
+    chunks = retrieve(standalone_question, user_id, top_k=5)
 
     yield f"data: {json.dumps({'type': 'sources', 'sources': chunks, 'contextualized_query': standalone_question})}\n\n"
 
     messages = build_prompt_with_history(question, chunks, history)
 
     with requests.post(
-        f"{OLLAMA_URL}/api/chat",
+        GROQ_API_URL,
+        headers=_groq_headers(),
         json={
-            "model":    CHAT_MODEL,
+            "model": CHAT_MODEL,
             "messages": messages,
-            "stream":   True,
+            "stream": True,
+            "reasoning_effort": "low",
         },
         stream=True,
     ) as response:
@@ -446,15 +458,25 @@ def query_with_memory_stream(question: str, history: list[dict]) -> Generator:
         for line in response.iter_lines():
             if not line:
                 continue
-            data  = json.loads(line)
-            token = data.get("message", {}).get("content", "")
+            decoded = line.decode("utf-8")
+            if not decoded.startswith("data: "):
+                continue
+
+            payload = decoded[len("data: "):]
+            if payload.strip() == "[DONE]":
+                yield f"data: {json.dumps({'type': 'done'})}\n\n"
+                break
+
+            try:
+                data = json.loads(payload)
+            except json.JSONDecodeError:
+                continue
+
+            delta = data.get("choices", [{}])[0].get("delta", {})
+            token = delta.get("content", "")
 
             if token:
                 yield f"data: {json.dumps({'type': 'token', 'token': token})}\n\n"
-
-            if data.get("done"):
-                yield f"data: {json.dumps({'type': 'done'})}\n\n"
-                break
 
 
 def expand_query(question: str) -> list[str]:
@@ -473,16 +495,17 @@ Original question: {question}
 Alternative queries:"""
 
     response = requests.post(
-        f"{OLLAMA_URL}/api/chat",
+        GROQ_API_URL,
+        headers=_groq_headers(),
         json={
-            "model":    CHAT_MODEL,
+            "model": CHAT_MODEL,
             "messages": [{"role": "user", "content": prompt}],
-            "stream":   False,
-        }
+            "stream": False,
+            "reasoning_effort": "low",
+        },
     )
     response.raise_for_status()
-
-    raw = response.json()["message"]["content"].strip()
+    raw = response.json()["choices"][0]["message"]["content"].strip()
 
     alternatives = []
     for line in raw.splitlines():
@@ -505,14 +528,14 @@ Alternative queries:"""
     return all_queries
 
 
-def multi_query_retrieve(question: str, top_k: int = 5) -> list[dict]:
+def multi_query_retrieve(question: str, user_id: str, top_k: int = 5) -> list[dict]:
     queries = expand_query(question)
     all_vector_results = []
     all_bm25_results   = []
 
     for q in queries:
-        all_vector_results.extend(vector_retrieve(q, top_k=10))
-        all_bm25_results.extend(bm25_retrieve(q, top_k=10))
+        all_vector_results.extend(vector_retrieve(q, user_id, top_k=10))
+        all_bm25_results.extend(bm25_retrieve(q, user_id, top_k=10))
 
     def dedup(chunks: list[dict]) -> list[dict]:
         seen, unique = set(), []
@@ -527,11 +550,8 @@ def multi_query_retrieve(question: str, top_k: int = 5) -> list[dict]:
     all_bm25_results   = dedup(all_bm25_results)
 
     fused = reciprocal_rank_fusion(
-        all_vector_results,
-        all_bm25_results,
-        top_k=15,
-        vector_weight=0.4,
-        bm25_weight=0.6,
+        all_vector_results, all_bm25_results,
+        top_k=15, vector_weight=0.4, bm25_weight=0.6,
     )
 
     return rerank(question, fused, top_k=top_k)
